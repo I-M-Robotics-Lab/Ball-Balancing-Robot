@@ -24,6 +24,12 @@ Discord: https://discord.com/invite/WJuUWsy6DJ
 
 The 3D models and print profile for a Bambu A1 printer can be found here: https://makerworld.com/en/models/1197770-ball-balancing-robot#profileId-1210633
 
+# This fork (wil-li-la/ballbot)
+
+- **Ball detection:** `Camera(detector="hough")` is the default and finds the ball by its round outline, whatever its colour. The original black-ball mask is still there as `detector="dark"`. The Hough settings (`hough_min_r`, `hough_max_r`, `hough_param1`, `hough_param2`) are in pixels of the 200 px wide frame.
+- **Camera Module 3 (IMX708):** its 120 fps mode is a centre crop that cuts off the plate, so this camera runs in the full field of view mode (2304x1296, up to 56 fps). It focuses once at start-up and keeps that lens position. The V2 camera keeps the original 120 fps setting.
+- **Live view without moving the servos:** run `cd ballbot && PYTHONPATH=src python3 -m ballbot.tools.liveview`, then open `http://<pi>:8000`. It shows the frame the controller sees, with the detected centre and the setpoint; `/stats` gives the detection rate and fps.
+
 # Ballbot – Ball Balancing Robot (Rev 9)
 
 A Raspberry Pi–based ball balancing robot using real-time vision feedback and PID control.
