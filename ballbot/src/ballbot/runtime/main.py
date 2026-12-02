@@ -1,5 +1,6 @@
 # runtime/main.py (rewrite: fixed imports, correct init order, PID JSON only, live debug toggles)
 
+import math
 import threading
 import time
 import cv2
@@ -76,13 +77,20 @@ class DebugMonitor:
 dbg = DebugFlags()
 mon = DebugMonitor()
 
+# Headless runs have no key presses to turn the debug prints on: BALLBOT_DEBUG=1 starts with
+# the vision heartbeat and PID prints enabled.
+if os.environ.get("BALLBOT_DEBUG") == "1":
+    dbg.master = dbg.cam = dbg.pid = True
+
 
 # ----------------------------
 # PID config (JSON) loader
 # ----------------------------
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PID_DEFAULTS = {"kp": 0.0063, "ki": 0.00005, "kd": 0.006025, "alpha": 0.65, "beta": 0.3}
+# latency_s: camera exposure + readout + processing + servo response. The ball keeps rolling meanwhile, so the
+# controller acts on where the Kalman filter says the ball will be latency_s from now, not where it was seen.
+PID_DEFAULTS = {"kp": 0.0063, "ki": 0.00005, "kd": 0.006025, "alpha": 0.65, "beta": 0.3, "latency_s": 0.08}
 PID_PATH = os.getenv("BALLBOT_PID", str(REPO_ROOT / "config" / "pid.json"))
 
 
@@ -120,6 +128,34 @@ print(f"[PID] kp={kp} ki={ki} kd={kd} alpha={alpha} beta={beta}", flush=True)
 
 PID = PIDcontroller(kp, ki, kd, alpha, beta, max_theta=model.maxtheta, conversion="tanh")
 
+
+latency = {"s": pid_cfg["latency_s"]}
+print(f"[PID] latency compensation {latency['s'] * 1000:.0f} ms", flush=True)
+
+
+def _watch_pid_file(period_s=1.0):
+    """Apply edits to config/pid.json while running, so gains can be tuned without a restart."""
+    p = Path(PID_PATH)
+    last = p.stat().st_mtime if p.exists() else None
+    while True:
+        time.sleep(period_s)
+        try:
+            m = p.stat().st_mtime
+        except OSError:
+            continue
+        if m == last:
+            continue
+        last = m
+        cfg = load_pid(PID_PATH, PID_DEFAULTS)
+        PID.kp, PID.ki, PID.kd = cfg["kp"], cfg["ki"], cfg["kd"]
+        PID.alpha, PID.beta = cfg["alpha"], cfg["beta"]
+        latency["s"] = cfg["latency_s"]
+        print(f"[PID] reloaded kp={PID.kp} ki={PID.ki} kd={PID.kd} alpha={PID.alpha} beta={PID.beta} "
+              f"latency_s={latency['s']}", flush=True)
+
+
+threading.Thread(target=_watch_pid_file, daemon=True).start()
+
 # Ensure subsystems start quiet (foreground keys toggle these)
 cam.debug = False
 cam.debug_mask = False
@@ -140,12 +176,31 @@ running = True
 mask_windows_open = False
 
 # State
-x, y = 100, 75
-x_t, y_t = (100, 75)
+x, y = cam.center
+x_t, y_t = cam.center   # plate centre in the camera frame
+
+
+# BALLBOT_TRACE=path.csv: one line per control step (time, valid, measured x/y, predicted x/y, velocity, tilt)
+trace_file = None
+if os.environ.get("BALLBOT_TRACE"):
+    trace_file = open(os.environ["BALLBOT_TRACE"], "w", buffering=1)
+    trace_file.write("t,valid,x,y,xp,yp,vx,vy,theta,phi\n")
 
 
 def update_robot_pos(x_t, y_t, x, y, valid):
-    theta, phi = PID.pid((x_t, y_t), (x, y), valid=valid)
+    raw_x, raw_y = x, y
+    vel = cam.ball_velocity if (valid and hasattr(cam, "ball_velocity")) else None   # Kalman velocity, px/s
+    if vel is not None:
+        # latency compensation: constant-velocity prediction of where the ball is by the time the plate moves.
+        # (Not adding the acceleration of the last command: feeding the command back into the D term diverges.)
+        x, y = x + vel[0] * latency["s"], y + vel[1] * latency["s"]
+    stream_state.update(pred=(x, y) if vel is not None else None)
+    theta, phi = PID.pid((x_t, y_t), (x, y), valid=valid, velocity=vel)
+    if trace_file is not None:
+        v = vel or (0.0, 0.0)
+        trace_file.write(f"{time.perf_counter():.4f},{int(valid)},{raw_x},{raw_y},{x:.2f},{y:.2f},"
+                         f"{v[0]:.1f},{v[1]:.1f},{theta:.3f},{phi:.1f}\n")
+    stream_state.update(valid=valid, theta=theta, phi=phi)
     robot.Goto_N_time_spherical(theta, phi, 8.26)
 
     if dbg.master and dbg.pid:
@@ -212,6 +267,90 @@ def process():
 
         if sleep_time > 0:
             time.sleep(sleep_time)
+
+
+# ----------------------------
+# Browser preview (BALLBOT_STREAM_PORT, e.g. 8000): the camera belongs to this process while it
+# runs, so tools.liveview cannot show it; this serves the same preview frames instead.
+# ----------------------------
+
+def start_stream(port):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def annotated():
+        with preview_lock:
+            pf = None if preview_frame is None else preview_frame.copy()
+        if pf is None:
+            return None
+        big = cv2.resize(pf, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
+        cv2.drawMarker(big, (x_t * 4, y_t * 4), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 24, 2)
+        valid = stream_state["valid"]
+        color = (0, 255, 0) if valid else (0, 0, 255)          # BGR
+        if valid and cam.detector in ("hough", "shape"):
+            cv2.circle(big, (x * 4, y * 4), int(cam.last_radius * 4), color, 3)
+        cv2.drawMarker(big, (x * 4, y * 4), color, cv2.MARKER_CROSS, 30, 3)
+        theta, phi = stream_state["theta"], stream_state["phi"]
+        pred = stream_state.get("pred")
+        if valid and pred:                              # where the controller thinks the ball will be
+            cv2.circle(big, (int(pred[0] * 4), int(pred[1] * 4)), 8, (255, 0, 255), -1)
+            cv2.line(big, (x * 4, y * 4), (int(pred[0] * 4), int(pred[1] * 4)), (255, 0, 255), 2)
+        win = getattr(cam, "_dbg_window", None)          # where the tracker searched this frame
+        if win:
+            cv2.rectangle(big, (win[0] * 4, win[1] * 4), (win[2] * 4 - 1, win[3] * 4 - 1), (120, 120, 120), 1)
+        if valid:
+            bx, by = x * 4, y * 4
+            # green: where we want the ball to go (towards the setpoint)
+            dx, dy = x_t - x, y_t - y
+            n = math.hypot(dx, dy)
+            if n > 2:
+                cv2.arrowedLine(big, (bx, by), (int(bx + 120 * dx / n), int(by + 120 * dy / n)),
+                                (0, 255, 0), 4, tipLength=0.25)
+            # orange: downhill direction of the commanded tilt = where the plate pushes the ball (phi + 180)
+            if theta > 0.2:
+                a = math.radians(phi + 180)
+                L = 25 * theta
+                cv2.arrowedLine(big, (bx, by), (int(bx + L * math.cos(a)), int(by + L * math.sin(a))),
+                                (0, 165, 255), 3, tipLength=0.25)
+        cv2.putText(big, f"camera {cam.fps:.1f} fps", (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (230, 230, 230), 2)
+        cv2.putText(big, f"x={x} y={y} {'OK' if valid else 'NO BALL'}  tilt={theta:.1f} deg dir={phi:.0f}",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+        cv2.putText(big, "green = want ball to go   orange = plate pushes ball", (10, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (230, 230, 230), 2)
+        return cv2.imencode(".jpg", big, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
+                self.end_headers()
+                while running:
+                    jpg = annotated()
+                    if jpg:
+                        self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+                    time.sleep(0.2)          # 5 fps preview: leave the CPU to the control loop
+                return
+            if self.path == "/frame.jpg":
+                body, ctype = annotated() or b"", "image/jpeg"
+            else:
+                body, ctype = (b'<html><body style="margin:0;background:#111;text-align:center">'
+                               b'<img src="/stream" style="max-width:100vw;max-height:100vh"></body></html>'), "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"[STREAM] preview at http://0.0.0.0:{port}", flush=True)
+
+
+stream_state = {"valid": False, "theta": 0.0, "phi": 0.0, "pred": None}
+if os.environ.get("BALLBOT_STREAM_PORT"):
+    start_stream(int(os.environ["BALLBOT_STREAM_PORT"]))
 
 
 # ----------------------------

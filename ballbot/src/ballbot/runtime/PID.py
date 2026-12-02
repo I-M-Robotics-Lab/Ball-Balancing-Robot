@@ -29,7 +29,9 @@ class PIDcontroller:
         self.I_MAX = 2000.0
         self.dropout_decay = 0.90  # 0.9 -> ramps toward 0 in ~10 cycles
 
-    def pid(self, target, current, valid=True):
+    def pid(self, target, current, valid=True, velocity=None):
+        """velocity: the ball's (vx, vy) in px/s from a tracker, if there is one. The setpoint is fixed, so
+        d(err)/dt is the ball's velocity; a filtered velocity is much less noisy than differencing pixels."""
         new_time = time.perf_counter()
         dt = (new_time - self.last_time) if self.last_time is not None else (1/50)
         dt = max(0.005, min(0.05, dt))  # clamp dt for stable D/I
@@ -58,8 +60,11 @@ class PIDcontroller:
         self.sum_err_y = max(-self.I_MAX, min(self.I_MAX, self.sum_err_y))
 
         # Derivative
-        d_err_x = (err_x - self.prev_err_x) / dt
-        d_err_y = (err_y - self.prev_err_y) / dt
+        if velocity is not None:
+            d_err_x, d_err_y = velocity
+        else:
+            d_err_x = (err_x - self.prev_err_x) / dt
+            d_err_y = (err_y - self.prev_err_y) / dt
 
         # PID output
         pid_x = self.kp * err_x + self.ki * self.sum_err_x + self.kd * d_err_x
