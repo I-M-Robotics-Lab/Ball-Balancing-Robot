@@ -213,7 +213,14 @@ x_t, y_t = cam.center   # plate centre in the camera frame
 trace_file = None
 if os.environ.get("BALLBOT_TRACE"):
     trace_file = open(os.environ["BALLBOT_TRACE"], "w", buffering=1)
-    trace_file.write("t,valid,x,y,xp,yp,vx,vy,theta,phi\n")
+    trace_file.write("t,valid,x,y,xp,yp,vx,vy,theta,phi,plate_ok,plate_x,plate_y,plate_r\n")
+
+
+def plate_cols():
+    p = cam.plate
+    if p is None:
+        return "0,,,"
+    return f"{int(p.valid)},{p.cx:.2f},{p.cy:.2f},{p.r:.2f}"
 
 
 def update_robot_pos(x_t, y_t, x, y, valid):
@@ -235,7 +242,7 @@ def update_robot_pos(x_t, y_t, x, y, valid):
     if trace_file is not None:
         v = vel or (0.0, 0.0)
         trace_file.write(f"{time.perf_counter():.4f},{int(valid)},{raw_x},{raw_y},{x:.2f},{y:.2f},"
-                         f"{v[0]:.1f},{v[1]:.1f},{theta:.3f},{phi:.1f}\n")
+                         f"{v[0]:.1f},{v[1]:.1f},{theta:.3f},{phi:.1f},{plate_cols()}\n")
     stream_state.update(valid=valid, theta=theta, phi=phi)
     robot.Goto_N_time_spherical(theta, phi, 8.26)
 
@@ -320,6 +327,10 @@ def start_stream(port):
             return None
         big = cv2.resize(pf, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
         cv2.drawMarker(big, (x_t * 4, y_t * 4), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 24, 2)
+        p = cam.plate
+        if p is not None and p.valid:                    # magenta: the ring as tracked this frame
+            cv2.circle(big, (int(p.cx * 4), int(p.cy * 4)), int(p.r * 4), (255, 0, 255), 2)
+            cv2.drawMarker(big, (int(p.cx * 4), int(p.cy * 4)), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
         valid = stream_state["valid"]
         color = (0, 255, 0) if valid else (0, 0, 255)          # BGR
         if valid and cam.detector in ("hough", "shape"):
@@ -367,7 +378,10 @@ def start_stream(port):
                 while running:
                     jpg = annotated()
                     if jpg:
-                        self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+                        try:
+                            self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+                        except (BrokenPipeError, ConnectionResetError):
+                            return           # the viewer closed the page: end this stream
                     time.sleep(0.2)          # 5 fps preview: leave the CPU to the control loop
                 return
             if self.path == "/frame.jpg":

@@ -4,5 +4,5 @@
   "kd": 0.02284,
   "alpha": 0.65,
   "beta": 0.3,
-  "latency_s": 0.08
+  "latency_s": 0.18
 }
