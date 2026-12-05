@@ -105,7 +105,8 @@ class Camera:
         self.roi_center = self.center
         # Plate = inside the ring's inner edge. The wide camera also sees the ring, its clamps and the
         # light behind them, whose arcs pass as circles; a detection must lie wholly inside the plate.
-        self.roi_radius = px(float(geo.get("plate_radius_mm", 1e6)))
+        self.plate_radius_mm = float(geo.get("plate_radius_mm", 1e6))
+        self.roi_radius = px(self.plate_radius_mm)
         # Image angle (atan2 in image x right, y down) of the kinematics' +x axis = servo s2 (channel 15)
         self.rotation_deg = float(geo.get("rotation_deg", 180.0))
         # The ring's inner edge, tracked every frame (see plate.py): where the plate really is in the image

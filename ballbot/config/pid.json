@@ -4,5 +4,7 @@
   "kd": 0.02284,
   "alpha": 0.65,
   "beta": 0.3,
-  "latency_s": 0.18
+  "latency_s": 0.18,
+  "pred_gain": 1.0,
+  "plant_accel_mm_s2": 1200.0
 }
