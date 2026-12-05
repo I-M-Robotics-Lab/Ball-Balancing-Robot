@@ -1,0 +1,10 @@
+{
+  "mm_per_px": 0.752,
+  "plate_center_px": [
+    139.8,
+    73.9
+  ],
+  "measured": "2026-12-05, Camera Module 3 Wide + clip lens, 267x150 frame: 50 mm paper edge = 66.5 px; plate centre/radius = fit of the ring's inner edge (90 px); rotation = image angle of servo ch15 (user: ch15 top, ch13 lower right, ch14 lower left in the stream)",
+  "plate_radius_mm": 67.7,
+  "rotation_deg": 270.0
+}

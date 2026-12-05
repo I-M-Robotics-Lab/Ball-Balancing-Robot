@@ -195,7 +195,14 @@ def update_robot_pos(x_t, y_t, x, y, valid):
         # (Not adding the acceleration of the last command: feeding the command back into the D term diverges.)
         x, y = x + vel[0] * latency["s"], y + vel[1] * latency["s"]
     stream_state.update(pred=(x, y) if vel is not None else None)
-    theta, phi = PID.pid((x_t, y_t), (x, y), valid=valid, velocity=vel)
+    # The PID works in mm (config/pid.json gains are per mm), so a new camera scale needs no retuning
+    k = cam.mm_per_px
+    vel_mm = (vel[0] * k, vel[1] * k) if vel is not None else None
+    theta, phi_img = PID.pid((x_t * k, y_t * k), (x * k, y * k), valid=valid, velocity=vel_mm)
+    # phi_img is the image direction of the ball from the setpoint. The kinematics take phi = the side to
+    # lower, in their own frame (servo s2 / channel 15 at 0 deg, s1 at 120, s3 at 240). The ball is at
+    # phi_img - rotation_deg in that frame, and the side to lower is opposite it.
+    phi = (phi_img - cam.rotation_deg + 180.0) % 360.0 if theta > 0 else 0.0
     if trace_file is not None:
         v = vel or (0.0, 0.0)
         trace_file.write(f"{time.perf_counter():.4f},{int(valid)},{raw_x},{raw_y},{x:.2f},{y:.2f},"
@@ -305,9 +312,10 @@ def start_stream(port):
             if n > 2:
                 cv2.arrowedLine(big, (bx, by), (int(bx + 120 * dx / n), int(by + 120 * dy / n)),
                                 (0, 255, 0), 4, tipLength=0.25)
-            # orange: downhill direction of the commanded tilt = where the plate pushes the ball (phi + 180)
+            # orange: downhill direction of the commanded tilt = where the plate pushes the ball: the lowered
+            # side (phi, kinematics frame) drawn in the image
             if theta > 0.2:
-                a = math.radians(phi + 180)
+                a = math.radians(phi + cam.rotation_deg)
                 L = 25 * theta
                 cv2.arrowedLine(big, (bx, by), (int(bx + L * math.cos(a)), int(by + L * math.sin(a))),
                                 (0, 165, 255), 3, tipLength=0.25)

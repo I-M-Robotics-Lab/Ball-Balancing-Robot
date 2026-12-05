@@ -17,9 +17,6 @@ from ballbot.runtime.camera import Camera
 
 SCALE = 4                    # frame shown 4x enlarged
 RING_RADIUS_MM = 50.0        # reference ring around the setpoint
-# Measured 2026-12-02 with a 50 mm paper edge lying on the plate: 730 px in the 1536 px wide camera
-# image = 127 px in the 267 px wide detector frame.
-MM_PER_PX = 0.394
 
 latest = None
 stats = {"frames": 0, "detected": 0, "fps": 0.0}
@@ -35,9 +32,9 @@ def loop(cam):
         big = cv2.resize(frame, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_NEAREST)
         sx, sy = cam.center          # main.py's x_t, y_t
         cv2.drawMarker(big, (sx * SCALE, sy * SCALE), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 24, 2)
-        ring_px = int(RING_RADIUS_MM / MM_PER_PX * SCALE)
+        ring_px = int(RING_RADIUS_MM / cam.mm_per_px * SCALE)
         cv2.circle(big, (sx * SCALE, sy * SCALE), ring_px, (255, 0, 255), 2)
-        cv2.putText(big, f"magenta: r = 5 cm ({MM_PER_PX} mm/px, paper calibration)",
+        cv2.putText(big, f"magenta: r = 5 cm ({cam.mm_per_px} mm/px, config/camera.json)",
                     (10, big.shape[0] - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                     (255, 0, 255), 2)
         color = (0, 255, 0) if valid else (0, 0, 255)   # BGR: the frame is BGR in memory
