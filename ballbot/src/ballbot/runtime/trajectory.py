@@ -23,7 +23,7 @@ from pathlib import Path
 
 DEFAULTS = {"mode": "center", "radius_mm": 50.0, "period_s": 4.0, "laps": 10, "direction": 1,
             "ramp_s": 3.0, "ff_gain": 1.0, "settle_mm": 5.0, "settle_speed_mm_s": 20.0, "settle_s": 1.5,
-            "countdown_s": 3.0, "lost_abort_s": 0.6, "ff_adapt": 1.0}
+            "countdown_s": 3.0, "lost_abort_s": 0.6, "adapt": 0.7, "max_radius_mm": 55.0}
 
 
 def _smooth(s):
@@ -46,11 +46,19 @@ class Trajectory:
         self.laps_done = 0
         self._ang_prev = None
         self._ang_total = 0.0
-        self._lap_r = []            # ball distance from the centre during the current lap, mm
+        self._lap_xy = []           # ball offsets from the centre during the current lap, mm
         self.lap_stats = []         # (lap, mean r, rms of r - radius) per finished lap
         self.message = ""
         self._exit_phase = 0.0
-        self.ff_scale = 1.0         # online correction of the feedforward, learned from the lap radius
+        # Learned per lap and kept between runs: the ball settles on a circle that is a few mm smaller than the
+        # setpoint's and off-centre (velocity-estimate lag, plate level, plant gain). The setpoint circle is moved
+        # and resized by what the last lap missed, so the ball's own circle converges on the asked one.
+        # The lap result sets a target; the setpoint walks to it at CORR_RATE so the reference never jumps.
+        self.r_corr = 0.0
+        self.c_corr = (0.0, 0.0)
+        self._r_goal = 0.0
+        self._c_goal = (0.0, 0.0)
+        self._last_step = None
         self.read_config(force=True)
 
     # ---- config ----------------------------------------------------------------------------------------------
@@ -103,8 +111,20 @@ class Trajectory:
         self.state = state
         self.t0 = time.perf_counter() if now is None else now
 
+    CORR_RATE = 8.0             # mm/s
+
+    def _walk_corrections(self, now):
+        dt = 0.0 if self._last_step is None else min(now - self._last_step, 0.1)
+        self._last_step = now
+        m = self.CORR_RATE * dt
+        self.r_corr += min(max(self._r_goal - self.r_corr, -m), m)
+        dx, dy = self._c_goal[0] - self.c_corr[0], self._c_goal[1] - self.c_corr[1]
+        n = math.hypot(dx, dy)
+        k = 1.0 if n <= m else m / n
+        self.c_corr = (self.c_corr[0] + k * dx, self.c_corr[1] + k * dy)
+
     def ff_gain(self):
-        return self.cfg["ff_gain"] * self.ff_scale
+        return self.cfg["ff_gain"]
 
     # ---- reference -------------------------------------------------------------------------------------------
     def _omega(self):
@@ -114,14 +134,17 @@ class Trajectory:
         """Setpoint offset from the centre (mm) at time t."""
         c = self.cfg
         if self.state == "circle":
-            r = c["radius_mm"] * _smooth((t - self.t0) / c["ramp_s"])
+            r = self._radius() * _smooth((t - self.t0) / c["ramp_s"])
             a = self.phase0 + self._omega() * (t - self.t0)
         elif self.state == "exit":
-            r = c["radius_mm"] * (1 - _smooth((t - self.t0) / c["ramp_s"]))
+            r = self._radius() * (1 - _smooth((t - self.t0) / c["ramp_s"]))
             a = self._exit_phase + self._omega() * (t - self.t0)
         else:
             return 0.0, 0.0
-        return r * math.cos(a), r * math.sin(a)
+        return self.c_corr[0] + r * math.cos(a), self.c_corr[1] + r * math.sin(a)
+
+    def _radius(self):
+        return min(self.cfg["radius_mm"] + self.r_corr, self.cfg["max_radius_mm"])
 
     def reference(self, t):
         """Position, velocity, acceleration of the setpoint at time t, offsets from the centre in mm."""
@@ -137,6 +160,7 @@ class Trajectory:
     def step(self, now, ball_mm, vel_mm, valid):
         """ball_mm: the measured ball offset from the centre (mm); vel_mm its velocity (mm/s)."""
         c = self.cfg
+        self._walk_corrections(now)
         if self.state == "settle" and not valid:      # no ball yet (e.g. just started): keep waiting for one
             self.still_since = None
             self.message = "waiting for the ball..."
@@ -168,7 +192,7 @@ class Trajectory:
             if left <= 0:
                 self.phase0 = math.atan2(ball_mm[1], ball_mm[0]) if math.hypot(*ball_mm) > 1.0 else 0.0
                 self._enter("circle", now)
-                self.laps_done, self._ang_prev, self._ang_total, self._lap_r = 0, None, 0.0, []
+                self.laps_done, self._ang_prev, self._ang_total, self._lap_xy = 0, None, 0.0, []
                 self.lap_stats = []
                 self.log(f"[TRAJ] GO: {c['laps']} laps, radius {c['radius_mm']} mm, period {c['period_s']} s")
             self.message = str(max(1, math.ceil(left)))
@@ -193,7 +217,7 @@ class Trajectory:
         if now - self.t0 < c["ramp_s"]:          # radius still growing: laps count from the full circle
             self._ang_prev = math.atan2(ball_mm[1], ball_mm[0])
             return
-        self._lap_r.append(r)
+        self._lap_xy.append(ball_mm)
         if r < 10.0:                              # too close to the centre for a meaningful angle
             return
         a = math.atan2(ball_mm[1], ball_mm[0])
@@ -203,18 +227,26 @@ class Trajectory:
         self._ang_prev = a
         if self._ang_total >= 2 * math.pi * (self.laps_done + 1):
             self.laps_done += 1
-            rs = self._lap_r
+            xy = self._lap_xy
+            rs = [math.hypot(px, py) for px, py in xy]
             mean = sum(rs) / len(rs)
             rms = math.sqrt(sum((x - c["radius_mm"]) ** 2 for x in rs) / len(rs))
             self.lap_stats.append((self.laps_done, mean, rms))
-            # The pull towards the centre is right when the ball rolls at the asked radius: a ball outside the
-            # circle got too little (the plant is weaker than plant_accel_mm_s2 says), inside too much.
-            # Scale the feedforward by the radius ratio (ff_adapt = how much of it per lap; 0 = off).
-            k = (mean / c["radius_mm"]) ** c["ff_adapt"]
-            self.ff_scale = min(max(self.ff_scale * k, 0.25), 2.0)
+            # The ball's own circle this lap: its centre is the mean position over the lap, its radius the mean
+            # distance from that centre. Move the setpoint circle by what was missed (adapt = fraction per lap).
+            ox = sum(p[0] for p in xy) / len(xy)
+            oy = sum(p[1] for p in xy) / len(xy)
+            rb = sum(math.hypot(px - ox, py - oy) for px, py in xy) / len(xy)
+            g = c["adapt"]
+            self._r_goal = min(max(self._r_goal + g * (c["radius_mm"] - rb), -15.0), 15.0)
+            cx, cy = self._c_goal[0] - g * ox, self._c_goal[1] - g * oy
+            n = math.hypot(cx, cy)
+            self._c_goal = (cx, cy) if n <= 10.0 else (cx * 10.0 / n, cy * 10.0 / n)
             self.log(f"[TRAJ] lap {self.laps_done}: mean radius {mean:.1f} mm, rms error {rms:.1f} mm, "
-                     f"min {min(rs):.1f} max {max(rs):.1f}, feedforward x{self.ff_scale:.2f}")
-            self._lap_r = []
+                     f"min {min(rs):.1f} max {max(rs):.1f}; ball circle r {rb:.1f} centre ({ox:+.1f},{oy:+.1f}) "
+                     f"-> setpoint r {min(c['radius_mm'] + self._r_goal, c['max_radius_mm']):.1f} "
+                     f"centre ({self._c_goal[0]:+.1f},{self._c_goal[1]:+.1f})")
+            self._lap_xy = []
 
     def _summary(self):
         if self.lap_stats:

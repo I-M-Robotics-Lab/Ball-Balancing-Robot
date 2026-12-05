@@ -1,9 +1,12 @@
 {
   "mode": "center",
-  "radius_mm": 50.0,
+  "radius_mm": 40.0,
   "period_s": 4.0,
   "laps": 10,
   "direction": 1,
   "ramp_s": 3.0,
-  "ff_gain": 1.0
+  "ff_gain": 0.6,
+  "settle_mm": 8.0,
+  "adapt": 0.7,
+  "max_radius_mm": 55.0
 }
