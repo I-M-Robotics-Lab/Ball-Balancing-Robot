@@ -26,11 +26,11 @@ class PIDcontroller:
         self.last_time = None
 
         # Anti-windup / dropout behavior
-        self.I_MAX = 2000.0
+        self.I_MAX = 788.0   # mm*s (was 2000 px*s at 0.394 mm/px)
         self.dropout_decay = 0.90  # 0.9 -> ramps toward 0 in ~10 cycles
 
     def pid(self, target, current, valid=True, velocity=None):
-        """velocity: the ball's (vx, vy) in px/s from a tracker, if there is one. The setpoint is fixed, so
+        """target, current in mm; velocity: the ball's (vx, vy) in mm/s from a tracker, if there is one. The setpoint is fixed, so
         d(err)/dt is the ball's velocity; a filtered velocity is much less noisy than differencing pixels."""
         new_time = time.perf_counter()
         dt = (new_time - self.last_time) if self.last_time is not None else (1/50)

@@ -7,6 +7,19 @@ import numpy as np
 from collections import deque
 import threading
 
+def _load_camera_geometry():
+    """config/camera.json: mm_per_px (frame scale on the plate) and plate_center_px (setpoint), both in the
+    frame take_picture() returns. Measure again whenever the camera, its lens or its mount changes."""
+    import json
+    from pathlib import Path
+    p = Path(__file__).resolve().parents[3] / "config" / "camera.json"
+    try:
+        text = p.read_text().strip()
+    except FileNotFoundError:
+        text = ""
+    return json.loads(text) if text else {}
+
+
 def _load_camera_map():
     import json
     from pathlib import Path
@@ -45,11 +58,15 @@ class Camera:
         # kinematics assume. config/camera_map.json {"hflip": bool, "vflip": bool} flips it at the sensor.
         self.cam_map = _load_camera_map()
         transform = Transform(hflip=int(self.cam_map.get("hflip", False)), vflip=int(self.cam_map.get("vflip", False)))
-        if model == "imx708":
+        # Every Camera Module 3 variant: libcamera names them imx708, imx708_wide, imx708_noir and
+        # imx708_wide_noir. An exact match sent the Wide module down the generic branch below (4:3 output
+        # that crops the 16:9 sensor, and a 2 MP frame whose resize alone cost ~21 ms per loop).
+        if model.startswith("imx708"):
             # Camera Module 3: its 120 fps mode is a 1536x864 centre crop that cuts off the plate, so use the
             # full field of view mode (2304x1296, up to 56 fps) instead of forcing 120 fps.
             # Ask for a 16:9 output too: a 4:3 output from this 16:9 mode crops 12.5 % off each side.
-            config = self.picam2.create_preview_configuration(main={"size": (1536, 864), "format": format},
+            # The ISP scales to 768x432, so take_picture() only resizes a small frame down to 267x150.
+            config = self.picam2.create_preview_configuration(main={"size": (768, 432), "format": format},
                                                               sensor={"output_size": (2304, 1296)},
                                                               transform=transform)
         else:
@@ -75,16 +92,23 @@ class Camera:
         self.frame_h = 150
         aspect = config["main"]["size"][0] / config["main"]["size"][1]
         self.frame_w = int(round(self.frame_h * aspect))
-        self.center = (self.frame_w // 2, self.frame_h // 2)
-        self.roi_center = self.center    # setpoint = plate centre
+        geo = _load_camera_geometry()
+        # Scale of the frame on the plate. Every size and speed below is set in mm and converted with it,
+        # so a new camera or lens only needs config/camera.json measured again.
+        self.mm_per_px = float(geo.get("mm_per_px", 0.394))
+        px = lambda mm: mm / self.mm_per_px
+        # Setpoint = plate centre, which need not be the frame centre
+        c = geo.get("plate_center_px", (self.frame_w // 2, self.frame_h // 2))
+        self.center = (int(round(c[0])), int(round(c[1])))
+        self.roi_center = self.center
         self.roi_radius = 200            # plate area (whole frame until the camera sees the plate rim)
-        self.max_jump_px = 35            # per frame at ~50 Hz
+        self.max_jump_px = px(13.8)      # per frame at ~50 Hz
         self.track_timeout_s = 0.3
         self._last_valid_t = 0.0
         self._radii = deque(maxlen=60)
         # "shape" detector parameters (150 px tall frame)
-        self.ball_min_r = 12
-        self.ball_max_r = 75
+        self.ball_min_r = int(round(px(4.7)))    # ball radius limits, 4.7-29.6 mm
+        self.ball_max_r = int(round(px(29.6)))
         self.canny_lo, self.canny_hi = 30, 80
         self.alt_circularity = 0.7       # HOUGH_GRADIENT_ALT param2: 1.0 = perfect circle
         self.hough_methods = ("alt", "grad")  # "alt" = HOUGH_GRADIENT_ALT, "grad" = HOUGH_GRADIENT
@@ -92,9 +116,9 @@ class Camera:
         self.ransac_iters = 24
         self.min_support = 0.6           # share of the visible circumference that must be edge
         # Tracking: the ball rolls with inertia, so predict it with a constant-velocity Kalman filter
-        self.search_margin_px = 20       # search window = 1.5 r + margin around the prediction
-        self.gate_px = 18                # accept detections this close to the prediction
-        self.kf_accel_std = 3000.0       # px/s^2: ~1.2 m/s^2 (rolling ball at ~10 deg tilt) at 0.394 mm/px
+        self.search_margin_px = px(7.9)  # search window = 1.5 r + margin around the prediction
+        self.gate_px = px(7.1)           # accept detections this close to the prediction
+        self.kf_accel_std = px(1182.0)   # 1.2 m/s^2 (rolling ball at ~10 deg tilt), in px/s^2
         self.kf_meas_std = 1.5           # px
         self._kf_s = None
         self._kf_P = None

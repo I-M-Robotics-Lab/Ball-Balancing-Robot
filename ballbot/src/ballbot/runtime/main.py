@@ -195,7 +195,10 @@ def update_robot_pos(x_t, y_t, x, y, valid):
         # (Not adding the acceleration of the last command: feeding the command back into the D term diverges.)
         x, y = x + vel[0] * latency["s"], y + vel[1] * latency["s"]
     stream_state.update(pred=(x, y) if vel is not None else None)
-    theta, phi = PID.pid((x_t, y_t), (x, y), valid=valid, velocity=vel)
+    # The PID works in mm (config/pid.json gains are per mm), so a new camera scale needs no retuning
+    k = cam.mm_per_px
+    vel_mm = (vel[0] * k, vel[1] * k) if vel is not None else None
+    theta, phi = PID.pid((x_t * k, y_t * k), (x * k, y * k), valid=valid, velocity=vel_mm)
     if trace_file is not None:
         v = vel or (0.0, 0.0)
         trace_file.write(f"{time.perf_counter():.4f},{int(valid)},{raw_x},{raw_y},{x:.2f},{y:.2f},"
