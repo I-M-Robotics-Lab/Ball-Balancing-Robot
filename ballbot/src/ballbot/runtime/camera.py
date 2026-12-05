@@ -101,7 +101,11 @@ class Camera:
         c = geo.get("plate_center_px", (self.frame_w // 2, self.frame_h // 2))
         self.center = (int(round(c[0])), int(round(c[1])))
         self.roi_center = self.center
-        self.roi_radius = 200            # plate area (whole frame until the camera sees the plate rim)
+        # Plate = inside the ring's inner edge. The wide camera also sees the ring, its clamps and the
+        # light behind them, whose arcs pass as circles; a detection must lie wholly inside the plate.
+        self.roi_radius = px(float(geo.get("plate_radius_mm", 1e6)))
+        # Image angle (atan2 in image x right, y down) of the kinematics' +x axis = servo s2 (channel 15)
+        self.rotation_deg = float(geo.get("rotation_deg", 180.0))
         self.max_jump_px = px(13.8)      # per frame at ~50 Hz
         self.track_timeout_s = 0.3
         self._last_valid_t = 0.0
@@ -215,14 +219,14 @@ class Camera:
         for support, cx, cy, r in scored:                      # best support first
             if r_med is not None and not (0.6 * r_med <= r <= 1.6 * r_med):
                 continue
+            if math.hypot(cx - self.roi_center[0], cy - self.roi_center[1]) + r > self.roi_radius + 2:
+                continue                                       # not wholly on the plate
             if pred is not None:
                 if math.hypot(cx - pred[0], cy - pred[1]) > self.gate_px:
                     continue
             else:
                 # starting a new track needs a whole ball in view, not a fragment at the edge
                 if not (r <= cx < w - r and r <= cy < h - r) or support < self.acquire_support:
-                    continue
-                if math.hypot(cx - self.roi_center[0], cy - self.roi_center[1]) > self.roi_radius:
                     continue
             best = (cx, cy, r)
             break
