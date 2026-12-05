@@ -16,6 +16,7 @@ from .controller import RobotController
 from .robotKinematics import RobotKinematics
 from .PID import PIDcontroller
 from .debug_overlay import draw_legend
+from . import autocal
 
 #-----------------------------
 # FOR HEADLESS
@@ -203,6 +204,12 @@ preview_lock = threading.Lock()
 
 running = True
 mask_windows_open = False
+
+# Startup calibration from the plate ring (setpoint, scale, rotation, latency); BALLBOT_AUTOCAL=0 skips it.
+# It needs an empty plate; with a ball on it only the setpoint and scale are measured.
+if os.environ.get("BALLBOT_AUTOCAL", "1") == "1":
+    print("[AUTOCAL] measuring the plate ring (keep the plate empty, ~6 s)", flush=True)
+    autocal.run(cam, robot, latency, log=lambda m: print(m, flush=True))
 
 # State
 x, y = cam.center
