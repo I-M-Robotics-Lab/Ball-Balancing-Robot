@@ -24,11 +24,29 @@ Discord: https://discord.com/invite/WJuUWsy6DJ
 
 The 3D models and print profile for a Bambu A1 printer can be found here: https://makerworld.com/en/models/1197770-ball-balancing-robot#profileId-1210633
 
-# This fork (wil-li-la/ballbot)
+# This fork (wil-li-la/ballbot): current control method
 
-- **Ball detection:** `Camera(detector="hough")` is the default and finds the ball by its round outline, whatever its colour. The original black-ball mask is still there as `detector="dark"`. The Hough settings (`hough_min_r`, `hough_max_r`, `hough_param1`, `hough_param2`) are in pixels of the 200 px wide frame.
-- **Camera Module 3 (IMX708):** its 120 fps mode is a centre crop that cuts off the plate, so this camera runs in the full field of view mode (2304x1296, up to 56 fps). It focuses once at start-up and keeps that lens position. The V2 camera keeps the original 120 fps setting.
-- **Live view without moving the servos:** run `cd ballbot && PYTHONPATH=src python3 -m ballbot.tools.liveview`, then open `http://<pi>:8000`. It shows the frame the controller sees, with the detected centre and the setpoint; `/stats` gives the detection rate and fps.
+The camera (Camera Module 3 **Wide**, imx708_wide, plus a 0.4x clip lens) sits on the base under the clear plate and looks up; the image is mirrored back with `config/camera_map.json` (`hflip`). The loop runs at 50 Hz on a 267x150 frame (the ISP outputs 768x432 directly; camera ~55 fps). Code: `ballbot/src/ballbot/runtime/`.
+
+1. **Ball detection** (`camera.py`, detector `shape`): round outline only, no colour. CLAHE + Canny, Hough candidates, RANSAC circle fit, arc support. A circle must lie wholly inside the plate ring, which removes the ring and clamp false detections. A constant-velocity Kalman filter tracks the ball and gives its velocity.
+2. **Plate ring tracking** (`plate.py`): the ring's inner edge is fitted every frame (0.2 ms). Because the camera is on the base, the ring moves when the plate tilts, so it measures where the plate really is.
+3. **Startup calibration** (`autocal.py`, ~6 s, plate must be empty; `BALLBOT_AUTOCAL=0` skips it). The setpoint is the ring centre with the plate commanded level. The scale is `plate_radius_mm` / ring radius. `rotation_deg` (image angle of the kinematic +x axis, servo ch15) comes from tilting 5 deg towards 6 directions and seeing where the ring moves. Results are in `/tmp/ballbot_autocal.json`; a value that fails its check keeps the config value.
+4. **Delay compensation** (`main.py` `predict()`). Tilt commands act ~0.18 s late (servo + mechanism + camera). Over that time the ball is driven by commands already sent, so the predictor integrates the command history: `x(t+tau) = x + v*tau + A*sum(u_i*w_i)`, and the same for v. Here `A = pred_gain * plant_accel_mm_s2`, the measured plate response, about 0.2-0.3 of g*5/7. Plain `x + v*tau` only adds damping. With the full predictor the 0.85 Hz cycle went from ~6 mm to 0.4 mm.
+5. **PID in mm** (`PID.py`): it acts on the predicted position and velocity. The output becomes the tilt `theta = max_theta * tanh(beta * r)`, where `max_theta` is 16.26 deg from the kinematics. The output direction is then rotated into the kinematic frame with `rotation_deg`.
+6. **Config**:
+   - `config/camera.json`: scale, plate centre and radius, rotation; startup calibration overrides it.
+   - `config/pid.json`: gains, `latency_s`, `pred_gain`, `plant_accel_mm_s2`; reloaded live.
+   - `config/calibration.json`: servo offsets; reloaded live. The plate was levelled from the mean command of a balance run.
+
+**Run** (on the Pi, from `ballbot/`):
+`BALLBOT_TRACE=/tmp/trace.csv BALLBOT_HW=1 BALLBOT_DEBUG=1 BALLBOT_STREAM_PORT=8000 PYTHONPATH=src .venv/bin/python -m ballbot.runtime.main`
+Start it with the plate empty and put the ball on after `[AUTOCAL] applied ...`. The debug stream is at `http://<pi>:8000/`. The trace logs, per step: ball, prediction, velocity, tilt and plate ring.
+
+**Status (2026-12-05):**
+- Measured: the ball holds at ~2 mm from centre with residual motion ~0.4 mm.
+- Inferred: the last ~2 mm is within the ball's static friction (≲1 deg tilt does not move it), and a stronger integral term then stick-slips the ball off the plate, so `ki` stays small.
+- Next goals: 10 laps on a 5 cm circle, then 10 bounces.
+- Camera-only live view (no servos): `PYTHONPATH=src python3 -m ballbot.tools.liveview`.
 
 # Ballbot – Ball Balancing Robot (Rev 9)
 
