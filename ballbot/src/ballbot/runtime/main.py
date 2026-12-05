@@ -91,7 +91,11 @@ if os.environ.get("BALLBOT_DEBUG") == "1":
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # latency_s: camera exposure + readout + processing + servo response. The ball keeps rolling meanwhile, so the
 # controller acts on where the Kalman filter says the ball will be latency_s from now, not where it was seen.
-PID_DEFAULTS = {"kp": 0.0063, "ki": 0.00005, "kd": 0.006025, "alpha": 0.65, "beta": 0.3, "latency_s": 0.08}
+# pred_gain / plant_accel_mm_s2: the predictor also integrates the tilt commands already sent but not yet acting
+# (see predict()). plant_accel_mm_s2 = ball acceleration per unit sin(tilt) as measured on this rig (well below
+# g*5/7); pred_gain scales that term, 0 = ball velocity extrapolation only.
+PID_DEFAULTS = {"kp": 0.0063, "ki": 0.00005, "kd": 0.006025, "alpha": 0.65, "beta": 0.3, "latency_s": 0.08,
+                "pred_gain": 0.0, "plant_accel_mm_s2": 1200.0}
 PID_PATH = os.getenv("BALLBOT_PID", str(REPO_ROOT / "config" / "pid.json"))
 
 
@@ -131,6 +135,8 @@ PID = PIDcontroller(kp, ki, kd, alpha, beta, max_theta=model.maxtheta, conversio
 
 
 latency = {"s": pid_cfg["latency_s"]}
+predictor = {"gain": pid_cfg["pred_gain"], "accel": pid_cfg["plant_accel_mm_s2"]}
+print(f"[PID] predictor gain {predictor['gain']} plant accel {predictor['accel']:.0f} mm/s^2", flush=True)
 print(f"[PID] latency compensation {latency['s'] * 1000:.0f} ms", flush=True)
 
 
@@ -151,8 +157,9 @@ def _watch_pid_file(period_s=1.0):
         PID.kp, PID.ki, PID.kd = cfg["kp"], cfg["ki"], cfg["kd"]
         PID.alpha, PID.beta = cfg["alpha"], cfg["beta"]
         latency["s"] = cfg["latency_s"]
+        predictor["gain"], predictor["accel"] = cfg["pred_gain"], cfg["plant_accel_mm_s2"]
         print(f"[PID] reloaded kp={PID.kp} ki={PID.ki} kd={PID.kd} alpha={PID.alpha} beta={PID.beta} "
-              f"latency_s={latency['s']}", flush=True)
+              f"latency_s={latency['s']} pred_gain={predictor['gain']} plant_accel={predictor['accel']}", flush=True)
 
 
 threading.Thread(target=_watch_pid_file, daemon=True).start()
@@ -230,13 +237,44 @@ def plate_cols():
     return f"{int(p.valid)},{p.cx:.2f},{p.cy:.2f},{p.r:.2f}"
 
 
+# Tilt commands sent, as (time, ux, uy): sin(tilt) along the commanded downhill direction, image axes.
+cmd_hist = []
+
+
+def predict(x, y, vel, now):
+    """Where the ball will be, and how fast, when a command sent now starts acting (latency_s from now).
+
+    The plate obeys the commands latency_s late, so over the next latency_s the ball is driven by the
+    commands of the last latency_s, which are known: a(s) = A * u(s - tau). Integrated exactly over the
+    piecewise-constant command history:
+        v(t+tau) = v + A * sum u_i * d_i
+        x(t+tau) = x + v*tau + A * sum u_i * ((t - a_i)^2 - (t - b_i)^2) / 2
+    for the command segments [a_i, b_i] inside [t - tau, t]. With A = 0 this is the old constant-velocity
+    extrapolation, which only adds damping and cannot cancel the delay. A (plant_accel_mm_s2 * pred_gain) must
+    not exceed the real plant gain: an overestimate feeds the commands back too strongly."""
+    tau = latency["s"]
+    A = predictor["gain"] * predictor["accel"] / cam.mm_per_px         # px/s^2 per unit sin(tilt)
+    dvx = dvy = dpx = dpy = 0.0
+    if A > 0:
+        start = now - tau
+        for i, (ti, ux, uy) in enumerate(cmd_hist):
+            a = max(ti, start)
+            b = cmd_hist[i + 1][0] if i + 1 < len(cmd_hist) else now
+            if b <= a:
+                continue
+            w = ((now - a) ** 2 - (now - b) ** 2) / 2
+            dvx += ux * (b - a); dvy += uy * (b - a)
+            dpx += ux * w; dpy += uy * w
+    vx, vy = vel
+    return (x + vx * tau + A * dpx, y + vy * tau + A * dpy), (vx + A * dvx, vy + A * dvy)
+
+
 def update_robot_pos(x_t, y_t, x, y, valid):
     raw_x, raw_y = x, y
+    now = time.perf_counter()
     vel = cam.ball_velocity if (valid and hasattr(cam, "ball_velocity")) else None   # Kalman velocity, px/s
     if vel is not None:
-        # latency compensation: constant-velocity prediction of where the ball is by the time the plate moves.
-        # (Not adding the acceleration of the last command: feeding the command back into the D term diverges.)
-        x, y = x + vel[0] * latency["s"], y + vel[1] * latency["s"]
+        (x, y), vel = predict(x, y, vel, now)
     stream_state.update(pred=(x, y) if vel is not None else None)
     # The PID works in mm (config/pid.json gains are per mm), so a new camera scale needs no retuning
     k = cam.mm_per_px
@@ -246,6 +284,11 @@ def update_robot_pos(x_t, y_t, x, y, valid):
     # lower, in their own frame (servo s2 / channel 15 at 0 deg, s1 at 120, s3 at 240). The ball is at
     # phi_img - rotation_deg in that frame, and the side to lower is opposite it.
     phi = (phi_img - cam.rotation_deg + 180.0) % 360.0 if theta > 0 else 0.0
+    s = math.sin(math.radians(theta))
+    down = math.radians(phi + cam.rotation_deg)                       # commanded downhill, image axes
+    cmd_hist.append((now, s * math.cos(down), s * math.sin(down)))
+    while len(cmd_hist) > 2 and cmd_hist[1][0] < now - latency["s"] - 0.05:
+        cmd_hist.pop(0)
     if trace_file is not None:
         v = vel or (0.0, 0.0)
         trace_file.write(f"{time.perf_counter():.4f},{int(valid)},{raw_x},{raw_y},{x:.2f},{y:.2f},"

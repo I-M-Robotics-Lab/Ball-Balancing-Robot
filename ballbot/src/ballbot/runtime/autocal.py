@@ -7,8 +7,10 @@ camera are measured at every start instead of trusted from config/camera.json:
   scale         plate_radius_mm / ring radius                         -> cam.mm_per_px
   rotation_deg  the plate is tilted 5 deg towards 6 kinematic directions; the ring moves towards the
                 lowered side, so (image direction of the move) - (kinematic direction) = rotation_deg
-  latency_s     delay that best explains the ring motion from the tilt commands (lagged least squares);
-                it spans servo + mechanism + camera, the horizon the controller has to predict over
+  latency_s     delay that best explains the ring motion from the tilt commands (lagged least squares),
+                logged only: a step probe gives 0.12 s where the closed-loop fit (ball acceleration and
+                ring vs the running commands, which includes the frame's age in the loop) gives 0.18 s,
+                and the predictor needs the latter; config/pid.json latency_s stays in charge
 
 Each value is applied only when it passes its check; otherwise the config value stays and a warning is
 printed. Results go to /tmp/ballbot_autocal.json. Plate level (servo offsets) is not measured here: the
@@ -146,11 +148,8 @@ def run(cam, robot, latency, log=print):
                 best = (float(lag), float(res))
         lag, res = best
         out.update(latency_s=round(lag, 2), latency_fit_unexplained=round(res, 3))
-        if 0.03 <= lag <= 0.35 and res < 0.3:
-            latency["s"] = lag
-            out["applied"].append("latency_s")
-        else:
-            log(f"[AUTOCAL] WARN latency fit {lag:.2f} s (unexplained {res:.0%}) not plausible: kept {latency['s']}")
+        if not (0.03 <= lag <= 0.35 and res < 0.3):
+            log(f"[AUTOCAL] WARN latency fit {lag:.2f} s (unexplained {res:.0%}) not plausible")
     return _finish(out, cam, latency, log)
 
 
