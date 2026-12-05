@@ -7,6 +7,8 @@ import numpy as np
 from collections import deque
 import threading
 
+from .plate import PlateTracker
+
 def _load_camera_geometry():
     """config/camera.json: mm_per_px (frame scale on the plate) and plate_center_px (setpoint), both in the
     frame take_picture() returns. Measure again whenever the camera, its lens or its mount changes."""
@@ -106,6 +108,8 @@ class Camera:
         self.roi_radius = px(float(geo.get("plate_radius_mm", 1e6)))
         # Image angle (atan2 in image x right, y down) of the kinematics' +x axis = servo s2 (channel 15)
         self.rotation_deg = float(geo.get("rotation_deg", 180.0))
+        # The ring's inner edge, tracked every frame (see plate.py): where the plate really is in the image
+        self.plate = PlateTracker(self.center, self.roi_radius) if "plate_radius_mm" in geo else None
         self.max_jump_px = px(13.8)      # per frame at ~50 Hz
         self.track_timeout_s = 0.3
         self._last_valid_t = 0.0
@@ -179,6 +183,8 @@ class Camera:
         cv2.destroyAllWindows()
 
     def coordinate(self, image):
+        if self.plate is not None:
+            self.plate.update(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
         if self.detector == "shape":
             return self.coordinate_shape(image)
         if self.detector == "hough":
