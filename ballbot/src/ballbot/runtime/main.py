@@ -17,6 +17,7 @@ from .robotKinematics import RobotKinematics
 from .PID import PIDcontroller
 from .debug_overlay import draw_legend
 from . import autocal
+from .trajectory import Trajectory
 
 #-----------------------------
 # FOR HEADLESS
@@ -222,6 +223,19 @@ if os.environ.get("BALLBOT_AUTOCAL", "1") == "1":
 x, y = cam.center
 x_t, y_t = cam.center   # plate centre in the camera frame
 
+# Moving setpoint (centre hold / circle runs), driven by config/trajectory.json or GET /circle
+traj = Trajectory(os.getenv("BALLBOT_TRAJ", str(REPO_ROOT / "config" / "trajectory.json")),
+                  log=lambda m: print(m, flush=True))
+# BALLBOT_MODE: what this run demonstrates. balance = hold the ball at the centre (default); circle = balance
+# until the ball is still, count down 3, 2, 1, then roll it round the circle (config/trajectory.json) and come
+# back to the centre. scripts/demo.sh sets it.
+RUN_MODE = os.environ.get("BALLBOT_MODE", "balance")
+if RUN_MODE == "circle":
+    traj.start()
+elif RUN_MODE != "balance":
+    raise SystemExit(f"[MODE] unknown BALLBOT_MODE={RUN_MODE!r} (balance | circle)")
+print(f"[MODE] {RUN_MODE}", flush=True)
+
 
 # BALLBOT_TRACE=path.csv: one line per control step (time, valid, measured x/y, predicted x/y, velocity, tilt)
 trace_file = None
@@ -279,14 +293,31 @@ def update_robot_pos(x_t, y_t, x, y, valid):
     # The PID works in mm (config/pid.json gains are per mm), so a new camera scale needs no retuning
     k = cam.mm_per_px
     vel_mm = (vel[0] * k, vel[1] * k) if vel is not None else None
-    theta, phi_img = PID.pid((x_t * k, y_t * k), (x * k, y * k), valid=valid, velocity=vel_mm)
-    # phi_img is the image direction of the ball from the setpoint. The kinematics take phi = the side to
-    # lower, in their own frame (servo s2 / channel 15 at 0 deg, s1 at 120, s3 at 240). The ball is at
-    # phi_img - rotation_deg in that frame, and the side to lower is opposite it.
-    phi = (phi_img - cam.rotation_deg + 180.0) % 360.0 if theta > 0 else 0.0
+    # Setpoint: the trajectory's reference at the time this command acts (the prediction's time), as an
+    # offset from the plate centre. The D term gets the velocity error, so a moving setpoint is not braked.
+    traj.step(now, ((raw_x - x_t) * k, (raw_y - y_t) * k), vel_mm, valid)
+    (rx, ry), (rvx, rvy), (rax, ray) = traj.reference(now + latency["s"])
+    stream_state.update(ref=(x_t + rx / k, y_t + ry / k) if traj.state in ("circle", "exit") else None)
+    d_err = (vel_mm[0] - rvx, vel_mm[1] - rvy) if vel_mm is not None else None
+    theta, phi_img = PID.pid((x_t * k + rx, y_t * k + ry), (x * k, y * k), valid=valid, velocity=d_err)
+    # PID tilt as sin(tilt) along the downhill direction (image axes): phi_img is the image direction of the
+    # ball from the setpoint, and the side to lower is opposite it.
     s = math.sin(math.radians(theta))
-    down = math.radians(phi + cam.rotation_deg)                       # commanded downhill, image axes
-    cmd_hist.append((now, s * math.cos(down), s * math.sin(down)))
+    ux, uy = -s * math.cos(math.radians(phi_img)), -s * math.sin(math.radians(phi_img))
+    # Feedforward: the tilt that gives the reference's acceleration on this plant (ball acceleration per unit
+    # sin(tilt) = plant_accel_mm_s2), e.g. the pull towards the centre that keeps the ball on a circle
+    if valid:
+        g = traj.ff_gain() / predictor["accel"]
+        ux, uy = ux + g * rax, uy + g * ray
+    s_max = math.sin(math.radians(model.maxtheta))
+    s = math.hypot(ux, uy)
+    if s > s_max:
+        ux, uy, s = ux * s_max / s, uy * s_max / s, s_max
+    theta = math.degrees(math.asin(s))
+    # The kinematics take phi = the side to lower in their own frame (servo s2 / channel 15 at 0 deg, s1 at 120,
+    # s3 at 240), which is the image direction minus rotation_deg.
+    phi = (math.degrees(math.atan2(uy, ux)) - cam.rotation_deg) % 360.0 if s > 1e-6 else 0.0
+    cmd_hist.append((now, ux, uy))
     while len(cmd_hist) > 2 and cmd_hist[1][0] < now - latency["s"] - 0.05:
         cmd_hist.pop(0)
     if trace_file is not None:
@@ -335,6 +366,8 @@ def process():
 
         # Vision
         x, y, valid = cam.coordinate(frame_copy)
+        if count % 25 == 0:
+            traj.read_config()         # config/trajectory.json edits (a stat call; the file is read on change)
 
         # Control
         update_robot_pos(x_t, y_t, x, y, valid)
@@ -377,6 +410,12 @@ def start_stream(port):
             return None
         big = cv2.resize(pf, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
         cv2.drawMarker(big, (x_t * 4, y_t * 4), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 24, 2)
+        if traj.state in ("settle", "countdown", "circle", "exit"):   # yellow: the circle to follow
+            R = traj.cfg["radius_mm"] / cam.mm_per_px
+            cv2.circle(big, (x_t * 4, y_t * 4), int(R * 4), (0, 255, 255), 1)
+        ref = stream_state.get("ref")
+        if ref:                                          # yellow dot: where the setpoint is now
+            cv2.circle(big, (int(ref[0] * 4), int(ref[1] * 4)), 9, (0, 255, 255), -1)
         p = cam.plate
         if p is not None and p.valid:                    # magenta: the ring as tracked this frame
             cv2.circle(big, (int(p.cx * 4), int(p.cy * 4)), int(p.r * 4), (255, 0, 255), 2)
@@ -397,7 +436,8 @@ def start_stream(port):
         if valid:
             bx, by = x * 4, y * 4
             # green: where we want the ball to go (towards the setpoint)
-            dx, dy = x_t - x, y_t - y
+            gx, gy = ref if ref else (x_t, y_t)
+            dx, dy = gx - x, gy - y
             n = math.hypot(dx, dy)
             if n > 2:
                 cv2.arrowedLine(big, (bx, by), (int(bx + 120 * dx / n), int(by + 120 * dy / n)),
@@ -414,6 +454,18 @@ def start_stream(port):
                     (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         cv2.putText(big, "green = want ball to go   orange = plate pushes ball", (10, 60),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (230, 230, 230), 2)
+        msg = traj.message
+        if traj.state == "countdown":                    # big 3, 2, 1 in the middle
+            (tw, th), _ = cv2.getTextSize(msg, cv2.FONT_HERSHEY_DUPLEX, 8, 14)
+            org = (big.shape[1] // 2 - tw // 2, big.shape[0] // 2 + th // 2)
+            cv2.putText(big, msg, org, cv2.FONT_HERSHEY_DUPLEX, 8, (0, 0, 0), 24)
+            cv2.putText(big, msg, org, cv2.FONT_HERSHEY_DUPLEX, 8, (0, 255, 255), 14)
+        elif msg:
+            last = traj.lap_stats[-1] if traj.lap_stats else None
+            if last and traj.state in ("circle", "exit", "center"):
+                msg += f"   last lap r={last[1]:.1f} mm rms={last[2]:.1f}"
+            cv2.putText(big, msg, (10, big.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 5)
+            cv2.putText(big, msg, (10, big.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
         return cv2.imencode(".jpg", big, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -436,9 +488,18 @@ def start_stream(port):
                 return
             if self.path == "/frame.jpg":
                 body, ctype = annotated() or b"", "image/jpeg"
+            elif self.path in ("/circle", "/center"):
+                if self.path == "/circle":
+                    traj.start()
+                else:
+                    traj.stop("/center")
+                body, ctype = f"{traj.state}\n".encode(), "text/plain"
             else:
-                body, ctype = (b'<html><body style="margin:0;background:#111;text-align:center">'
-                               b'<img src="/stream" style="max-width:100vw;max-height:100vh"></body></html>'), "text/html"
+                body, ctype = (b'<html><body style="margin:0;background:#111;text-align:center;color:#ddd;font:16px sans-serif">'
+                               b'<div style="padding:6px"><button onclick="fetch(\'/circle\')" style="font-size:18px">'
+                               b'Start circle (3, 2, 1)</button> <button onclick="fetch(\'/center\')" '
+                               b'style="font-size:18px">Back to centre</button></div>'
+                               b'<img src="/stream" style="max-width:100vw;max-height:92vh"></body></html>'), "text/html"
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.end_headers()

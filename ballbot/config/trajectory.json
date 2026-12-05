@@ -1,0 +1,9 @@
+{
+  "mode": "center",
+  "radius_mm": 50.0,
+  "period_s": 4.0,
+  "laps": 10,
+  "direction": 1,
+  "ramp_s": 3.0,
+  "ff_gain": 1.0
+}
