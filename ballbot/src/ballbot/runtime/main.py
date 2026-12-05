@@ -156,6 +156,35 @@ def _watch_pid_file(period_s=1.0):
 
 threading.Thread(target=_watch_pid_file, daemon=True).start()
 
+
+def _watch_calibration_file(period_s=1.0):
+    """Apply edits to config/calibration.json while running, so the plate can be levelled (servo offsets)
+    without a restart. A file that fails to parse is reported and the current calibration is kept."""
+    from .controller import load_calibration, _ensure_fields
+    p = Path(robot.calibration_file)
+    if not p.exists():
+        return
+    last = p.stat().st_mtime
+    while True:
+        time.sleep(period_s)
+        try:
+            m = p.stat().st_mtime
+        except OSError:
+            continue
+        if m == last:
+            continue
+        last = m
+        try:
+            cal = _ensure_fields(load_calibration(p))
+        except Exception as e:
+            print(f"[CAL] reload failed, keeping the current calibration: {e}", flush=True)
+            continue
+        robot.cal = cal          # read on every servo command
+        print("[CAL] reloaded offsets: " + " ".join(f"{k}={cal[k]['offset']}" for k in ("s1", "s2", "s3")), flush=True)
+
+
+threading.Thread(target=_watch_calibration_file, daemon=True).start()
+
 # Ensure subsystems start quiet (foreground keys toggle these)
 cam.debug = False
 cam.debug_mask = False
